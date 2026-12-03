@@ -587,10 +587,16 @@
 
     function analyzeImage() {
       const target = Number(targetFraction.value) || null;
-      const frame = readPaper(loadedImage);
-      if (!frame) return { division: 'unknown', target };
+      const paper = readPaper(loadedImage);
+      if (!paper) return { division: 'unknown', target };
 
-      const lines = findDivisionLines(frame);
+      const darkInk = makeInkMask(paper.light);
+      let frame = darkInk;
+      let lines = findDivisionLines(frame);
+      if (!lines.length) {
+        frame = makeInkMask(paper.light, { maxLight: 215, minContrast: 10 });
+        lines = findDivisionLines(frame);
+      }
       if (!lines.length) return { division: 'unknown', target };
       const areas = findPartAreas(lines);
       const parts = areas.length;
@@ -605,11 +611,18 @@
         else if (largestDeviation >= .16) division = 'unequal';
         else division = 'borderline';
       }
-      const written = division === 'equal' && supportedParts.includes(parts)
-        ? readWrittenFraction(removeDivisionInk(frame, lines, 4))
-        : null;
-      const hasWriting = !!written || (division === 'equal'
-        && inkComponents(ink, PAPER_SIZE, PAPER_SIZE).some(component => component.length >= 20));
+      let written = null;
+      let hasWriting = false;
+      if (division === 'equal' && supportedParts.includes(parts)) {
+        written = readWrittenFraction(removeDivisionInk(darkInk, lines, 4), paper.writingAngle);
+        let writingInk = ink;
+        if (!written) {
+          const pencilInk = makeInkMask(paper.light, { maxLight: 215, minContrast: 7 });
+          written = readWrittenFraction(removeDivisionInk(pencilInk, lines, 4), paper.writingAngle, true);
+          writingInk = removeDivisionInk(pencilInk, lines, 7);
+        }
+        hasWriting = !!written || inkComponents(writingInk, PAPER_SIZE, PAPER_SIZE).some(component => component.length >= 20);
+      }
       return { division, parts, target, written, hasWriting };
     }
 
@@ -624,8 +637,11 @@
       const { data } = drawing.getImageData(0, 0, width, height);
       const corners = detectPaperCorners(data, width, height);
       if (!corners) return null;
-      const light = rectifyPaper(data, width, corners);
-      return makeInkMask(light);
+      const [a, b] = corners;
+      return {
+        light: rectifyPaper(data, width, corners),
+        writingAngle: Math.atan2(b.y - a.y, b.x - a.x)
+      };
     }
 
     function detectPaperCorners(data, width, height) {
@@ -653,23 +669,62 @@
       const components = inkComponents(closed, width, height);
       const paper = components.reduce((largest, component) => component.length > largest.length ? component : largest, []);
       if (paper.length < width * height * .2) return null;
-      const corners = [null, null, null, null];
-      const extrema = [Infinity, Infinity, Infinity, Infinity];
-      for (const index of paper) {
-        const x = index % width, y = Math.floor(index / width);
-        const values = [x + y, y - x, -x - y, x - y];
-        for (let i = 0; i < 4; i++) {
-          if (values[i] < extrema[i]) {
-            extrema[i] = values[i];
-            corners[i] = { x, y };
-          }
-        }
-      }
+      const corners = findPaperQuadrilateral(paper, width, height);
+      if (!corners) return null;
       const frameArea = polygonArea(corners);
       const hasMargin = corners.every(({ x, y }) => x >= 3 && y >= 3 && x < width - 3 && y < height - 3);
       const sideLengths = corners.map((p, i) => Math.hypot(p.x - corners[(i + 1) % 4].x, p.y - corners[(i + 1) % 4].y));
       if (!hasMargin || Math.min(...sideLengths) < 70 || paper.length / frameArea < .88 || paper.length / frameArea > 1.12) return null;
       return corners;
+    }
+
+    function findPaperQuadrilateral(paper, width, height) {
+      const left = new Int32Array(height).fill(width);
+      const right = new Int32Array(height).fill(-1);
+      for (const index of paper) {
+        const x = index % width, y = Math.floor(index / width);
+        left[y] = Math.min(left[y], x);
+        right[y] = Math.max(right[y], x);
+      }
+      const points = [];
+      for (let y = 0; y < height; y++) {
+        if (left[y] <= right[y]) points.push({ x: left[y], y }, { x: right[y], y });
+      }
+      points.sort((a, b) => a.x - b.x || a.y - b.y);
+      const cross = (a, b, c) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+      const hullSide = sequence => {
+        const side = [];
+        for (const point of sequence) {
+          while (side.length > 1 && cross(side.at(-2), side.at(-1), point) <= 0) side.pop();
+          side.push(point);
+        }
+        return side.slice(0, -1);
+      };
+      // Keep the four strongest corners of the paper outline, including a diamond.
+      const outline = [...hullSide(points), ...hullSide(points.reverse())];
+      if (outline.length < 4) return null;
+      while (outline.length > 4) {
+        let smallest = Infinity, remove = 0;
+        for (let i = 0; i < outline.length; i++) {
+          const area = cross(outline[(i + outline.length - 1) % outline.length], outline[i], outline[(i + 1) % outline.length]);
+          if (area < smallest) {
+            smallest = area;
+            remove = i;
+          }
+        }
+        outline.splice(remove, 1);
+      }
+      let start = 0, mostHorizontal = -Infinity;
+      outline.forEach((point, i) => {
+        const next = outline[(i + 1) % 4];
+        const dx = next.x - point.x, dy = next.y - point.y;
+        const heading = dx / Math.hypot(dx, dy);
+        if (heading > mostHorizontal) {
+          mostHorizontal = heading;
+          start = i;
+        }
+      });
+      return [...outline.slice(start), ...outline.slice(0, start)];
     }
 
     function closeMask(mask, width, height, radius) {
@@ -742,7 +797,7 @@
       return light;
     }
 
-    function makeInkMask(light) {
+    function makeInkMask(light, { maxLight = 161, minContrast = 22 } = {}) {
       const size = PAPER_SIZE;
       const stride = size + 1;
       const sum = new Int32Array(stride ** 2);
@@ -762,7 +817,7 @@
           const mean = (sum[end + x + radius + 1] + sum[start + x - radius]
             - sum[start + x + radius + 1] - sum[end + x - radius]) / (radius * 2 + 1) ** 2;
           const index = y * size + x;
-          mask[index] = light[index] < 161 && mean - light[index] > 22 ? 1 : 0;
+          mask[index] = light[index] < maxLight && mean - light[index] > minContrast ? 1 : 0;
         }
       }
       return mask;
@@ -930,12 +985,16 @@
         return Array.from({ length: steps + 1 }, (_, i) => [startX + (x - startX) * i / steps, startY + (y - startY) * i / steps]);
       }))]);
 
-    function readWrittenFraction(mask) {
+    function readWrittenFraction(divisionInkRemoved, angle, pencil = false) {
+      // The paper can be tilted even when its handwriting is upright in the photo.
+      const mask = Math.abs(angle) > Math.PI / 18
+        ? restoreWritingOrientation(divisionInkRemoved, angle)
+        : divisionInkRemoved;
       const bars = findWrittenBars(mask);
       const readings = new Map();
       for (const bar of bars) {
-        const numerator = readDigit(mask, bar, -1);
-        const denominator = readDigit(mask, bar, 1);
+        const numerator = readDigit(mask, bar, -1, pencil);
+        const denominator = readDigit(mask, bar, 1, pencil);
         if (!numerator || !denominator) continue;
         const fraction = `${numerator.digit}/${denominator.digit}`;
         const error = numerator.error + denominator.error + (1 - bar.coverage) * .17;
@@ -946,8 +1005,24 @@
       return best[0];
     }
 
+    function restoreWritingOrientation(mask, angle) {
+      const cosine = Math.cos(angle), sine = Math.sin(angle);
+      const size = Math.ceil(PAPER_SIZE * (Math.abs(cosine) + Math.abs(sine)));
+      const center = (size - 1) / 2, originalCenter = (PAPER_SIZE - 1) / 2;
+      const oriented = new Uint8Array(size * size);
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const dx = x - center, dy = y - center;
+          const sx = Math.round(originalCenter + cosine * dx + sine * dy);
+          const sy = Math.round(originalCenter - sine * dx + cosine * dy);
+          if (sx >= 0 && sx < PAPER_SIZE && sy >= 0 && sy < PAPER_SIZE) oriented[y * size + x] = mask[sy * PAPER_SIZE + sx];
+        }
+      }
+      return oriented;
+    }
+
     function findWrittenBars(mask) {
-      const size = PAPER_SIZE;
+      const size = Math.sqrt(mask.length);
       const ink = [];
       for (let i = 0; i < mask.length; i++) {
         if (mask[i]) ink.push({ x: i % size, y: Math.floor(i / size) });
@@ -973,7 +1048,7 @@
             } else if (start >= 0 && (x - end > 2 || x === size)) {
               const length = end - start + 1;
               const coverage = votes / length;
-              if (length >= size * .061 && length <= size * .35 && coverage >= .83) {
+              if (length >= PAPER_SIZE * .061 && length <= PAPER_SIZE * .35 && coverage >= .83) {
                 candidates.push({ start, end, row, slope, length, coverage });
               }
               start = -1;
@@ -993,7 +1068,8 @@
       return bars;
     }
 
-    function readDigit(mask, bar, direction) {
+    function readDigit(mask, bar, direction, pencil) {
+      const size = Math.sqrt(mask.length);
       const padding = Math.round(bar.length * .035);
       const left = bar.start - padding, width = bar.length + padding * 2;
       const gap = Math.max(2, Math.round(bar.length * .025));
@@ -1001,16 +1077,20 @@
       const window = new Uint8Array(width * height);
       for (let x = 0; x < width; x++) {
         const column = x + left;
-        if (column < 0 || column >= PAPER_SIZE) continue;
-        const baseline = Math.round(bar.row + bar.slope * (column - PAPER_SIZE / 2));
+        if (column < 0 || column >= size) continue;
+        const baseline = Math.round(bar.row + bar.slope * (column - size / 2));
         for (let y = 0; y < height; y++) {
           const row = direction < 0 ? baseline - gap - height + y + 1 : baseline + gap + y;
-          if (row >= 0 && row < PAPER_SIZE) window[y * width + x] = mask[row * PAPER_SIZE + column];
+          if (row >= 0 && row < size) window[y * width + x] = mask[row * size + column];
         }
       }
-      const components = inkComponents(window, width, height).sort((a, b) => b.length - a.length);
-      const [glyph, extra] = components;
-      if (!glyph || glyph.length < 10 || (extra && extra.length >= Math.max(9, glyph.length * .20))) return null;
+      const readComponents = radius => inkComponents(closeMask(window, width, height, radius), width, height)
+        .sort((a, b) => b.length - a.length);
+      const hasSecondStrokeGroup = (glyph, extra) => extra && extra.length >= Math.max(9, glyph.length * .20);
+      let [glyph, extra] = readComponents(1);
+      // Weak parts of a pencil curve can disappear after the image is resampled.
+      if (pencil && glyph && hasSecondStrokeGroup(glyph, extra)) [glyph, extra] = readComponents(4);
+      if (!glyph || glyph.length < 10 || hasSecondStrokeGroup(glyph, extra)) return null;
       const points = Array.from(glyph, index => [index % width, Math.floor(index / width)]);
       const xs = points.map(([x]) => x), ys = points.map(([, y]) => y);
       const minX = Math.min(...xs), minY = Math.min(...ys);
@@ -1019,7 +1099,12 @@
       if (direction < 0 ? minY === 0 : minY + h === height) return null;
       if (h < Math.max(8, bar.length * .29) || h > bar.length * 1.21 || barDistance > bar.length * .54) return null;
       // A plain handwritten 1 is a narrow, near-vertical stroke.
-      if (w / h < .36) return { digit: 1, error: .02 + w / h * .08 };
+      // For a numerator touching the bar, ignore the last rows next to the bar.
+      const stem = points.filter(([, y]) => y < minY + h * .79).map(([x]) => x);
+      const stemWidth = direction < 0 && pencil
+        ? Math.max(...stem) - Math.min(...stem) + 1
+        : w;
+      if (stemWidth / h < .36) return { digit: 1, error: .02 + stemWidth / h * .08 };
       if (w / h > 1.35 || w < 5) return null;
       const normalized = points.map(([x, y]) => [(x - minX) / (w - 1), (y - minY) / (h - 1)]);
       const distances = new Map();
