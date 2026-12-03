@@ -601,15 +601,18 @@
       const areas = findPartAreas(lines);
       const parts = areas.length;
       const ideal = 1 / parts;
-      // Give borderline measurements a separate outcome because of pen width and paper curl.
+      // Pen width and paper curl affect smaller parts more. Keep borderline measurements for review.
       const largestDeviation = Math.max(...areas.map(area => Math.abs(area - ideal) / ideal));
+      const equalTolerance = parts === 2 ? .065 : parts === 4 ? .085 : .11;
       const ink = removeDivisionInk(frame, lines, 7);
       const hasPartialLine = findDivisionLines(ink, lines).length > 0;
       let division = 'unknown';
       if (!hasPartialLine) {
-        if (largestDeviation <= .11) division = 'equal';
-        else if (largestDeviation >= .16) division = 'unequal';
-        else division = 'borderline';
+        if (largestDeviation <= equalTolerance) division = 'equal';
+        else if (largestDeviation >= .16) {
+          const unclearMark = lines.length > 1 && hasCrossedDivisionLine(frame, lines);
+          division = unclearMark ? 'crossed-line' : 'unequal';
+        } else division = 'borderline';
       }
       let written = null;
       let hasWriting = false;
@@ -668,7 +671,7 @@
       const closed = closeMask(mask, width, height, 3);
       const components = inkComponents(closed, width, height);
       const paper = components.reduce((largest, component) => component.length > largest.length ? component : largest, []);
-      if (paper.length < width * height * .2) return null;
+      if (paper.length < width * height * .14) return null;
       const corners = findPaperQuadrilateral(paper, width, height);
       if (!corners) return null;
       const frameArea = polygonArea(corners);
@@ -858,14 +861,14 @@
         if (duplicate) continue;
         const coverage = traceLine(mask, candidate, a, b);
         if (existingLines) {
-          const runLength = coverage.longest * length / 24;
-          if (runLength > size * .45) return [candidate];
+          const runLength = (coverage.end - coverage.start) * length;
           const touchesDivision = fraction => {
             const x = a.x + (b.x - a.x) * fraction, y = a.y + (b.y - a.y) * fraction;
-            return Math.min(x, y, size - x, size - y) < 24
-              || existingLines.some(line => Math.abs(x * line.nx + y * line.ny - line.position) < 14);
+            return Math.min(x, y, size - 1 - x, size - 1 - y) <= 19
+              || existingLines.some(line => Math.abs(x * line.nx + y * line.ny - line.position) <= 11);
           };
-          if (runLength > size * .22 && touchesDivision(coverage.start) && touchesDivision(coverage.end)) return [candidate];
+          // Hatching and handwriting can be long, but a subdivision must connect two boundaries.
+          if (runLength > size * .2 && touchesDivision(coverage.start) && touchesDivision(coverage.end)) return [candidate];
           continue;
         }
         if (coverage.sections >= 20 && coverage.longest >= 10 && coverage.hits >= .63 && coverage.tight >= .42) lines.push(candidate);
@@ -891,9 +894,10 @@
     function traceLine(mask, line, a, b) {
       const sections = 24, steps = 8;
       const reach = 5;
-      let hits = 0, tightHits = 0, covered = 0, consecutive = 0, longest = 0, endSection = 0;
+      let hits = 0, tightHits = 0, covered = 0, consecutive = 0, longest = 0;
+      let runStart = 0, longestStart = 0, longestEnd = 0;
       for (let section = 0; section < sections; section++) {
-        let localHits = 0;
+        let localHits = 0, first = -1, last = -1;
         for (let step = 0; step < steps; step++) {
           const position = (section * steps + step + .5) / (sections * steps);
           const x = a.x + (b.x - a.x) * position, y = a.y + (b.y - a.y) * position;
@@ -904,22 +908,28 @@
               nearest = Math.min(nearest, Math.abs(offset));
             }
           }
-          if (nearest <= reach) localHits++;
+          if (nearest <= reach) {
+            localHits++;
+            if (first < 0) first = position;
+            last = position;
+          }
           if (nearest <= 2) tightHits++;
         }
         hits += localHits;
         if (localHits >= steps / 2) {
           covered++;
+          if (!consecutive) runStart = first;
           consecutive++;
           if (consecutive > longest) {
             longest = consecutive;
-            endSection = section + 1;
+            longestStart = runStart;
+            longestEnd = last;
           }
         } else {
           consecutive = 0;
         }
       }
-      return { sections: covered, longest, start: (endSection - longest) / sections, end: endSection / sections,
+      return { sections: covered, longest, start: longestStart, end: longestEnd,
         hits: hits / (sections * steps), tight: tightHits / (sections * steps) };
     }
 
@@ -960,6 +970,40 @@
         const x = index % PAPER_SIZE, y = Math.floor(index / PAPER_SIZE);
         return lines.some(line => Math.abs(line.nx * x + line.ny * y - line.position) <= margin) ? 0 : ink;
       });
+    }
+
+    function hasCrossedDivisionLine(mask, lines) {
+      const marks = removeDivisionInk(mask, lines, 3);
+      const angles = [35, 45, 55, 65, 75].map(degrees => degrees * Math.PI / 180);
+      for (const line of lines) {
+        const ends = paperCrossing(line);
+        if (!ends) continue;
+        const [a, b] = ends;
+        const length = Math.hypot(b.x - a.x, b.y - a.y);
+        const heading = Math.atan2(b.y - a.y, b.x - a.x);
+        for (let distance = 35; distance < length - 35; distance += 3) {
+          const x = a.x + Math.cos(heading) * distance;
+          const y = a.y + Math.sin(heading) * distance;
+          const hasStroke = side => angles.some(angle => {
+            const cos = Math.cos(heading + side * angle), sin = Math.sin(heading + side * angle);
+            return [-1, 1].every(direction => {
+              let hits = 0;
+              for (let step = 8; step <= 19; step += 2) {
+                for (let offset = -2; offset <= 2; offset++) {
+                  const sx = Math.round(x + cos * step * direction - sin * offset);
+                  const sy = Math.round(y + sin * step * direction + cos * offset);
+                  if (sx < 0 || sx >= PAPER_SIZE || sy < 0 || sy >= PAPER_SIZE || !marks[sy * PAPER_SIZE + sx]) continue;
+                  hits++;
+                  break;
+                }
+              }
+              return hits >= 4;
+            });
+          });
+          if (hasStroke(-1) && hasStroke(1)) return true;
+        }
+      }
+      return false;
     }
 
     // Stroke shapes for reading a single handwritten digit above or below a bar.
@@ -1161,6 +1205,10 @@
       const { division, parts, target } = analysis;
       if (division === 'unknown') {
         showResult('try', `${name}，還看不清楚怎麼分`, '請把紙攤平，拍到完整的四個角，並沿著要用的摺痕把分隔線描清楚。');
+        return;
+      }
+      if (division === 'crossed-line') {
+        showResult('try', `${name}，先確認要算哪一條線`, '有一條分隔線看起來畫了叉。請把畫錯的線擦掉，或用另一張紙只描要用的摺痕，再拍一次。');
         return;
       }
       if (division === 'borderline') {
